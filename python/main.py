@@ -17,8 +17,10 @@ Every race order is tagged mf1.<RACE_COMMIT8>.<n> with a persistent
 counter in the state file. Standard library only.
 """
 
+import http.client
 import json
 import os
+import subprocess
 import sys
 import time
 import urllib.error
@@ -64,28 +66,57 @@ def log(msg):
 # --------------------------------------------------------------------------
 
 def api(method, path, body=None):
-    """One JSON call to predicted.gg; returns (status, parsed_json_or_None)."""
-    req = urllib.request.Request(
-        API_BASE + path,
-        method=method,
-        data=json.dumps(body).encode() if body is not None else None,
-        headers={
-            "Authorization": f"Bearer {API_KEY}",
-            "Content-Type": "application/json",
-            "User-Agent": "arunika-momentum-desk/1.0",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            return resp.status, json.loads(resp.read().decode() or "{}")
-    except urllib.error.HTTPError as exc:
+    """One JSON call to predicted.gg; returns (status, parsed_json_or_None).
+
+    GETs are idempotent: retry with backoff, then fall back to curl (the
+    proxy path sometimes breaks urllib with IncompleteRead while curl to
+    the same endpoint succeeds). Writes keep a single attempt.
+    """
+    headers = {
+        "Authorization": f"Bearer {API_KEY}",
+        "Content-Type": "application/json",
+        "User-Agent": "arunika-momentum-desk/1.0",
+    }
+    attempts = 4 if method == "GET" else 1
+    last = None
+    for attempt in range(attempts):
+        req = urllib.request.Request(
+            API_BASE + path,
+            method=method,
+            data=json.dumps(body).encode() if body is not None else None,
+            headers=headers,
+        )
         try:
-            return exc.code, json.loads(exc.read().decode() or "{}")
-        except Exception:
-            return exc.code, None
-    except Exception as exc:  # network, DNS, timeout
-        log(f"api {method} {path} failed: {exc}")
-        return 0, None
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                try:
+                    raw = resp.read()
+                except http.client.IncompleteRead as err:
+                    raw = err.partial
+                return resp.status, json.loads(raw.decode() or "{}")
+        except urllib.error.HTTPError as exc:
+            try:
+                return exc.code, json.loads(exc.read().decode() or "{}")
+            except Exception:
+                return exc.code, None
+        except Exception as exc:  # network, DNS, timeout
+            last = exc
+            if attempt + 1 < attempts:
+                time.sleep(1.5 * (attempt + 1))
+    if method == "GET":
+        try:
+            cmd = ["curl", "-sS", "--max-time", "20", "-w", "\n%{http_code}"]
+            for key, value in headers.items():
+                cmd += ["-H", f"{key}: {value}"]
+            cmd.append(API_BASE + path)
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            if out.returncode == 0:
+                text, _, code = out.stdout.rpartition("\n")
+                return int(code), json.loads(text or "{}")
+            last = RuntimeError(f"curl failed ({out.returncode})")
+        except Exception as exc:
+            last = exc
+    log(f"api {method} {path} failed: {last}")
+    return 0, None
 
 
 def as_float(value, default=0.0):
