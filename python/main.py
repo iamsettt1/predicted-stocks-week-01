@@ -51,7 +51,9 @@ PROFIT_LOCK = 0.028         # flatten + stop, bank the split
 TRAIL_ARM = 0.015           # trailing rail arms once the day is +1.5%
 TRAIL_GIVEBACK = 0.012      # ...and fires on a 1.2% fall from the peak
 MAX_POSITION_FRAC = 0.55    # per-name cap, fraction of equity
-ORDER_SLICE_FRAC = 0.25     # max notional per single order
+ORDER_SLICE_FRAC = 0.20     # per-order slice; venue cap is 25% of equity
+                            # and the 0.2% limit collar pushes a 25% slice
+                            # over it (size_cap rejects, 2026-12-28)
 REBALANCE_BAND_FRAC = 0.03  # ignore target drifts under 3% of equity
 MIN_ORDER_USD = 250.0
 
@@ -271,10 +273,18 @@ def place_order(state, symbol, side, qty, ref_price=None):
         body["type"] = "market"
     status, resp = api("POST", "/v1/orders", body)
     order = (resp or {}).get("order") or {}
+    detail = (order.get("reason") or (resp or {}).get("reason")
+              or (resp or {}).get("error") or (resp or {}).get("message")
+              or "")
     log(f"order {body['client_order_id']} {side} {body['qty']} {symbol} "
         f"{body['type']} -> http {status} {order.get('status', '')} "
-        f"{order.get('reason', '')}".rstrip())
+        f"{detail}".rstrip())
     save_state(state)  # counter must survive even if we die mid-tick
+    # A 2xx can still carry a rejected order (e.g. size_cap); counting it
+    # as placed burns the rebalance budget without any fill.
+    if order.get("status") in ("rejected", "cancelled", "canceled",
+                               "expired"):
+        return False
     return 200 <= status < 300
 
 
@@ -297,7 +307,7 @@ def current_positions():
 
 
 def flatten(state, positions, prices, equity, reason):
-    """Sell every long (cover any stray short) in <=25%-of-equity slices."""
+    """Sell every long (cover any stray short) in <=20%-of-equity slices."""
     if not positions:
         log(f"flatten ({reason}): already flat")
         return
@@ -410,8 +420,7 @@ def rebalance(state, positions, prices, weights, equity, buying_power):
         while remaining >= MIN_ORDER_USD:
             chunk_usd = min(remaining, slice_usd)
             if not place_order(state, symbol, "buy", chunk_usd / ref, ref):
-                budget = 0.0
-                break
+                break  # this symbol only; other buys may still fill
             remaining -= chunk_usd
             budget -= chunk_usd
         if budget < MIN_ORDER_USD:
