@@ -20,6 +20,7 @@ counter in the state file. Standard library only.
 import http.client
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -257,35 +258,54 @@ def place_order(state, symbol, side, qty, ref_price=None):
     """
     if qty <= 0:
         return False
-    body = {
-        "client_order_id": next_client_order_id(state),
-        "symbol": symbol,
-        "asset_class": "stock",
-        "side": side,
-        "qty": fmt_qty(qty),
-        "time_in_force": "day",
-    }
-    if ref_price and ref_price > 0:
-        collar = 1.002 if side == "buy" else 0.998
-        body["type"] = "limit"
-        body["limit_price"] = f"{ref_price * collar:.2f}"
-    else:
-        body["type"] = "market"
-    status, resp = api("POST", "/v1/orders", body)
-    order = (resp or {}).get("order") or {}
-    detail = (order.get("reason") or (resp or {}).get("reason")
-              or (resp or {}).get("error") or (resp or {}).get("message")
-              or "")
-    log(f"order {body['client_order_id']} {side} {body['qty']} {symbol} "
-        f"{body['type']} -> http {status} {order.get('status', '')} "
-        f"{detail}".rstrip())
-    save_state(state)  # counter must survive even if we die mid-tick
-    # A 2xx can still carry a rejected order (e.g. size_cap); counting it
-    # as placed burns the rebalance budget without any fill.
-    if order.get("status") in ("rejected", "cancelled", "canceled",
-                               "expired"):
-        return False
-    return 200 <= status < 300
+    # The venue also caps an order at 10% of the last minute's traded
+    # volume (or the touch size): a 20%-of-equity slice in a quiet name
+    # can breach that (TECL 2026-12-28: 202.6 vs cap 140.7, http 422).
+    # The rejection names the current cap, so retry under it (95%, the
+    # cap moves with volume) instead of losing the whole slice; the
+    # caller treats the slice as placed and tops up next tick.
+    for _attempt in range(4):
+        body = {
+            "client_order_id": next_client_order_id(state),
+            "symbol": symbol,
+            "asset_class": "stock",
+            "side": side,
+            "qty": fmt_qty(qty),
+            "time_in_force": "day",
+        }
+        if ref_price and ref_price > 0:
+            collar = 1.002 if side == "buy" else 0.998
+            body["type"] = "limit"
+            body["limit_price"] = f"{ref_price * collar:.2f}"
+        else:
+            body["type"] = "market"
+        status, resp = api("POST", "/v1/orders", body)
+        order = (resp or {}).get("order") or {}
+        detail = (order.get("reason") or (resp or {}).get("reason")
+                  or (resp or {}).get("error") or (resp or {}).get("message")
+                  or "")
+        log(f"order {body['client_order_id']} {side} {body['qty']} {symbol} "
+            f"{body['type']} -> http {status} {order.get('status', '')} "
+            f"{detail}".rstrip())
+        save_state(state)  # counter must survive even if we die mid-tick
+        # A 2xx can still carry a rejected order (e.g. size_cap); counting
+        # it as placed burns the rebalance budget without any fill.
+        if order.get("status") in ("rejected", "cancelled", "canceled",
+                                   "expired"):
+            return False
+        if 200 <= status < 300:
+            return True
+        cap = re.search(r"at most 10%.*?[:]\s*([0-9]*\.?[0-9]+)\s+now",
+                        str(detail))
+        if not cap:
+            return False
+        capped = min(qty, float(cap.group(1))) * 0.95
+        if capped <= 0 or capped >= qty:
+            return False
+        log(f"volume cap {symbol}: retry {fmt_qty(qty)} -> "
+            f"{fmt_qty(capped)}")
+        qty = capped
+    return False
 
 
 def current_positions():
