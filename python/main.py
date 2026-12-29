@@ -295,6 +295,38 @@ def place_order(state, symbol, side, qty, ref_price=None):
             return False
         if 200 <= status < 300:
             return True
+        if status == 0:
+            # Ambiguous transport failure: the order may still have
+            # landed (2026-12-29 mf1.deeb246d.56 filled despite http 0,
+            # while .58 never reached the venue). Counting a landed
+            # order as failed leaves the caller's buying-power budget
+            # undecremented and the next buy overshoots into a 422.
+            # Verify by client_order_id before deciding.
+            ostatus, oresp = api("GET", "/v1/orders?limit=20")
+            if ostatus == 200 and oresp:
+                for item in oresp.get("items", []):
+                    if item.get("client_order_id") != body["client_order_id"]:
+                        continue
+                    landed = item.get("status") not in (
+                        "rejected", "cancelled", "canceled", "expired")
+                    log(f"order {body['client_order_id']} verify after "
+                        f"http 0: venue status {item.get('status')}")
+                    return landed
+                log(f"order {body['client_order_id']} verify after "
+                    f"http 0: not at venue, treated as lost")
+            return False
+        # Buying-power rejection names the available power; retry under
+        # it (95%) instead of losing the slice, same as the volume cap.
+        bp = re.search(r"account has \$([0-9,]*\.?[0-9]+)", str(detail))
+        if bp and side == "buy" and ref_price and ref_price > 0:
+            available = float(bp.group(1).replace(",", ""))
+            capped = available * 0.95 / (ref_price * 1.002)
+            if capped <= 0 or capped >= qty or capped * ref_price < MIN_ORDER_USD:
+                return False
+            log(f"buying power {symbol}: retry {fmt_qty(qty)} -> "
+                f"{fmt_qty(capped)} (available ${available:.2f})")
+            qty = capped
+            continue
         cap = re.search(r"at most 10%.*?[:]\s*([0-9]*\.?[0-9]+)\s+now",
                         str(detail))
         if not cap:
